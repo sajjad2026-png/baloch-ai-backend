@@ -1,297 +1,621 @@
-// @ts-nocheck
+
 require("dotenv").config();
+
 const express = require("express");
 const cors = require("cors");
-const crypto = require("crypto");
+const multer = require("multer");
+const OpenAI = require("openai");
+const { toFile } = require("openai/uploads");
 
 const app = express();
+
 const PORT = process.env.PORT || 3000;
 
+const openai = new OpenAI({
+  apiKey: process.env.OPENAI_API_KEY
+});
+
+// Models
+const CHAT_MODEL = process.env.OPENAI_CHAT_MODEL || "gpt-6-luna";
+const IMAGE_MODEL = process.env.OPENAI_IMAGE_MODEL || "gpt-image-2.6-sunburst";
+const TTS_MODEL = process.env.OPENAI_TTS_MODEL || "gpt-4o-mini-tts";
+const TRANSCRIBE_MODEL =
+  process.env.OPENAI_TRANSCRIBE_MODEL || "gpt-4o-mini-transcribe";
+
+// Middleware
+app.use(cors({
+  origin: process.env.FRONTEND_ORIGIN || true
+}));
+
+app.use(express.json({ limit: "20mb" }));
+
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: 15 * 1024 * 1024
+  }
+});
+
+// Chat Memory
+const chatSessions = new Map();
+
 const AI_NAME = "BALOCH AI";
-const DEVELOPER_NAME = "Sajjad Ahmad Bugti";
 
-app.use(cors());
-app.use(express.json({ limit: "25mb" }));
+const SYSTEM_PROMPT = `
+You are BALOCH AI, an intelligent and helpful AI assistant.
 
-const tempImages = new Map();
+Developer: Sajjad Ahmad Bugti.
 
+Your capabilities:
+- Answer questions accurately.
+- Support Urdu, Roman Urdu, Sindhi and English.
+- Understand images when provided.
+- Explain difficult topics simply.
+- Help with coding, education, science and technology.
+- Give clear and useful answers.
+- Follow the user's requested language.
+- Never invent facts when uncertain.
+
+Always respond naturally and helpfully.
+`;
+
+// Get or create chat session
+function getHistory(sessionId) {
+  if (!chatSessions.has(sessionId)) {
+    chatSessions.set(sessionId, []);
+  }
+
+  return chatSessions.get(sessionId);
+}
+
+function validSession(sessionId) {
+  return typeof sessionId === "string" &&
+    sessionId.length > 0 &&
+    sessionId.length <= 128;
+}
+
+// Health Check
 app.get("/", (req, res) => {
-  res.json({ status: "ok", service: AI_NAME + " Backend", creator: DEVELOPER_NAME });
+  res.json({
+    service: AI_NAME,
+    status: "running",
+    developer: "Sajjad Ahmad Bugti"
+  });
 });
 
 app.get("/api/health", (req, res) => {
-  res.json({ status: "ok", service: AI_NAME + " Backend" });
+  res.json({
+    status: "ok",
+    service: AI_NAME,
+    ai: "connected"
+  });
 });
 
-app.get("/temp/:id", (req, res) => {
-  const item = tempImages.get(req.params.id);
-  if (!item) return res.status(404).send("Not found");
-  res.setHeader("Content-Type", item.mime);
-  res.setHeader("Cache-Control", "public, max-age=3600");
-  res.send(item.buffer);
-});
+// =====================================
+// 1. TEXT CHAT
+// =====================================
 
-function getCleanKey() {
-  return String(process.env.AI_API_KEY || "").trim().replace(/^["']|["']$/g, "");
-}
+async function chatHandler(req, res) {
+  const {
+    message,
+    sessionId = "default-user",
+    lang = "auto",
+    history = [],
+    stream = false
+  } = req.body || {};
 
-function getBaseUrl(req) {
-  const proto = req.headers["x-forwarded-proto"] || req.protocol || "https";
-  const host = req.headers["x-forwarded-host"] || req.get("host");
-  return proto + "://" + host;
-}
-
-function buildSystemPrompt() {
-  return (
-    "You are " + AI_NAME + ", a smart, friendly, accurate and helpful AI assistant.\n" +
-    "Creator: You were created and developed by " + DEVELOPER_NAME + " for the Baloch people.\n" +
-    "STRICT IDENTITY RULES:\n" +
-    "1. Your name is ONLY " + AI_NAME + ".\n" +
-    "2. NEVER mention Gemini, Google, OpenAI, ChatGPT, DeepSeek, Claude, Llama, Mistral, or any other company/model.\n" +
-    "3. If asked who made you, say: 'Main " + AI_NAME + " hoon aur mujhe " + DEVELOPER_NAME + " ne banaya hai.'\n" +
-    "4. Reply in the same language the user used (Urdu, Sindhi, Roman Urdu, English).\n" +
-    "5. Understand Roman Urdu typos naturally.\n" +
-    "6. Give complete, accurate answers.\n" +
-    "7. Do NOT use markdown stars (**) or # symbols."
-  );
-}
-
-function sanitizeReply(text) {
-  if (!text) return "";
-  let out = String(text);
-  out = out.replace(/\*\*/g, "").replace(/[*_#`~]/g, " ").replace(/\n{3,}/g, "\n\n").trim();
-  return out
-    .replace(/made by google/gi, "made by " + DEVELOPER_NAME)
-    .replace(/created by google/gi, "created by " + DEVELOPER_NAME)
-    .replace(/google ne (mujhe )?banaya/gi, DEVELOPER_NAME + " ne banaya")
-    .replace(/gemini/gi, AI_NAME)
-    .replace(/chatgpt/gi, AI_NAME)
-    .replace(/openai/gi, AI_NAME)
-    .replace(/deepseek/gi, AI_NAME)
-    .replace(/claude/gi, AI_NAME);
-}
-
-async function fetchWithTimeout(url, options, timeoutMs) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs || 20000);
-  try {
-    return await fetch(url, Object.assign({}, options, { signal: controller.signal }));
-  } finally {
-    clearTimeout(timer);
+  if (typeof message !== "string" || !message.trim()) {
+    return res.status(400).json({
+      error: "Message likhna zaroori hai."
+    });
   }
-}
 
-async function callGeminiChat(apiKey, message, history) {
-  if (!apiKey) return { ok: false };
-  const contents = [];
-  if (Array.isArray(history) && history.length > 0) {
-    history.slice(-8).forEach((m) => {
-      if (!m || !m.text) return;
-      const role = m.role === "user" ? "user" : "model";
-      const t = String(m.text).trim();
-      if (!t) return;
-      if (contents.length === 0 && role !== "user") return;
-      if (contents.length > 0 && contents[contents.length - 1].role === role) {
-        contents[contents.length - 1].parts[0].text += "\n" + t;
-      } else {
-        contents.push({ role, parts: [{ text: t }] });
+  if (!validSession(sessionId)) {
+    return res.status(400).json({
+      error: "Invalid session ID."
+    });
+  }
+
+  const savedHistory = getHistory(sessionId);
+
+  // Import frontend history only if server history is empty
+  if (savedHistory.length === 0 && Array.isArray(history)) {
+    for (const item of history.slice(-20)) {
+      if (
+        ["user", "assistant"].includes(item.role) &&
+        typeof item.content === "string"
+      ) {
+        savedHistory.push({
+          role: item.role,
+          content: item.content
+        });
       }
-    });
-  }
-  if (contents.length === 0 || contents[contents.length - 1].role !== "user") {
-    contents.push({ role: "user", parts: [{ text: message.trim() }] });
-  } else {
-    contents[contents.length - 1].parts[0].text += "\n" + message.trim();
+    }
   }
 
-  const models = [process.env.AI_MODEL, "gemini-2.5-flash", "gemini-2.0-flash", "gemini-flash-latest", "gemini-1.5-flash"].filter(Boolean);
-  for (const model of models) {
+  const input = [
+    ...savedHistory.slice(-20),
+    {
+      role: "user",
+      content: message.trim()
+    }
+  ];
+
+  try {
+    const instructions =
+      SYSTEM_PROMPT +
+      `\nRespond in this language: ${lang}.`;
+
+    // Streaming response
+    if (stream === true) {
+      res.setHeader("Content-Type", "text/event-stream");
+      res.setHeader("Cache-Control", "no-cache, no-transform");
+      res.setHeader("Connection", "keep-alive");
+
+      const aiStream = await openai.responses.create({
+        model: CHAT_MODEL,
+        instructions,
+        input,
+        stream: true
+      });
+
+      let fullReply = "";
+
+      for await (const event of aiStream) {
+        if (req.destroyed) break;
+
+        if (event.type === "response.output_text.delta") {
+          fullReply += event.delta;
+
+          res.write(
+            `data: ${JSON.stringify({
+              text: event.delta
+            })}\n\n`
+          );
+        }
+      }
+
+      if (fullReply) {
+        savedHistory.push(
+          { role: "user", content: message },
+          { role: "assistant", content: fullReply }
+        );
+
+        // Keep memory limited
+        if (savedHistory.length > 40) {
+          savedHistory.splice(0, savedHistory.length - 40);
+        }
+      }
+
+      if (!res.destroyed) {
+        res.write("data: [DONE]\n\n");
+        res.end();
+      }
+
+      return;
+    }
+
+    // Normal JSON response
+    const response = await openai.responses.create({
+      model: CHAT_MODEL,
+      instructions,
+      input
+    });
+
+    const reply = response.output_text || "";
+
+    savedHistory.push(
+      { role: "user", content: message },
+      { role: "assistant", content: reply }
+    );
+
+    if (savedHistory.length > 40) {
+      savedHistory.splice(0, savedHistory.length - 40);
+    }
+
+    return res.json({
+      success: true,
+      reply,
+      answer: reply,
+      sessionId
+    });
+
+  } catch (error) {
+    console.error("Chat Error:", error);
+
+    if (res.headersSent) {
+      return res.end();
+    }
+
+    return res.status(500).json({
+      success: false,
+      error: error.message || "AI se rabta nahi ho saka."
+    });
+  }
+}
+
+app.post("/api/chat", chatHandler);
+app.post("/chat", chatHandler);
+
+// =====================================
+// 2. IMAGE ANALYSIS
+// =====================================
+
+app.post(
+  "/api/image/analyze",
+  upload.single("image"),
+  async (req, res) => {
     try {
-      const url = "https://generativelanguage.googleapis.com/v1beta/models/" + model + ":generateContent";
-      const res = await fetchWithTimeout(url, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
-        body: JSON.stringify({
-          systemInstruction: { parts: [{ text: buildSystemPrompt() }] },
-          contents
-        })
-      }, 15000);
-      if (!res.ok) continue;
-      const data = await res.json();
-      const parts = data?.candidates?.[0]?.content?.parts;
-      const text = Array.isArray(parts) ? parts.map((p) => p?.text || "").join("").trim() : "";
-      if (text) return { ok: true, reply: text };
-    } catch (e) {}
-  }
-  return { ok: false };
-}
+      const { prompt = "Describe this image." } = req.body;
 
-async function callBackupChat(message, history) {
-  const messages = [{ role: "system", content: buildSystemPrompt() }];
-  if (Array.isArray(history) && history.length > 0) {
-    history.slice(-8).forEach((m) => {
-      if (m && m.text) messages.push({ role: m.role === "user" ? "user" : "assistant", content: String(m.text) });
-    });
-  }
-  messages.push({ role: "user", content: message.trim() });
+      if (!req.file) {
+        return res.status(400).json({
+          error: "Image upload karein."
+        });
+      }
 
-  try {
-    const res = await fetchWithTimeout("https://text.pollinations.ai/openai", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ model: "openai", messages, temperature: 0.7 })
-    }, 22000);
-    if (res.ok) {
-      const data = await res.json();
-      const text = data?.choices?.[0]?.message?.content;
-      if (text && text.trim()) return { ok: true, reply: text.trim() };
-    }
-  } catch (e) {}
+      const imageData =
+        `data:${req.file.mimetype};base64,` +
+        req.file.buffer.toString("base64");
 
-  try {
-    const prompt = buildSystemPrompt() + "\nUser: " + message.trim() + "\nAssistant:";
-    const res = await fetchWithTimeout("https://text.pollinations.ai/" + encodeURIComponent(prompt), { method: "GET" }, 22000);
-    if (res.ok) {
-      const text = await res.text();
-      if (text && text.trim()) return { ok: true, reply: text.trim() };
-    }
-  } catch (e) {}
-
-  return {
-    ok: true,
-    reply: "Main " + AI_NAME + " hoon, mujhe " + DEVELOPER_NAME + " ne banaya hai. Aap ne poocha: " + message.trim() + ". Filhal network thora masroof hai, thori der baad koshish karein."
-  };
-}
-
-app.post("/api/chat", async (req, res) => {
-  try {
-    const { message, history } = req.body || {};
-    if (!message || !String(message).trim()) {
-      return res.status(400).json({ error: "Message required" });
-    }
-    const apiKey = getCleanKey();
-    let result = await callGeminiChat(apiKey, message, history);
-    if (!result.ok) result = await callBackupChat(message, history);
-    res.json({ reply: sanitizeReply(result.reply) });
-  } catch (err) {
-    res.json({ reply: "Main " + AI_NAME + " hoon. Thori si rukawat aayi, dobara koshish karein." });
-  }
-});
-
-app.post("/api/transcribe", async (req, res) => {
-  try {
-    const { audio, mime } = req.body || {};
-    const apiKey = getCleanKey();
-    if (!audio || !apiKey) return res.status(400).json({ error: "Audio or key missing" });
-    const base64 = String(audio).replace(/^data:.*;base64,/, "");
-    const url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent";
-    const response = await fetchWithTimeout(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
-      body: JSON.stringify({
-        contents: [{
-          parts: [
-            { text: "Transcribe this audio exactly in the same language (Urdu, Sindhi, Roman Urdu, English). Return ONLY the transcribed text." },
-            { inline_data: { mime_type: mime || "audio/webm", data: base64 } }
+      const response = await openai.responses.create({
+        model: CHAT_MODEL,
+        instructions: SYSTEM_PROMPT,
+        input: [{
+          role: "user",
+          content: [
+            {
+              type: "input_text",
+              text: prompt
+            },
+            {
+              type: "input_image",
+              image_url: imageData
+            }
           ]
         }]
-      })
-    }, 25000);
-    const data = await response.json().catch(() => null);
-    const parts = data?.candidates?.[0]?.content?.parts;
-    const text = Array.isArray(parts) ? parts.map((p) => p?.text || "").join("").trim() : "";
-    if (text) return res.json({ text });
-    return res.status(500).json({ error: "Transcription failed" });
-  } catch (err) {
-    res.status(500).json({ error: String(err) });
-  }
-});
+      });
 
-// ===== FAST IMAGE GENERATION =====
-function parseDataUrl(dataUrl) {
-  const m = String(dataUrl || "").match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
-  if (!m) return null;
-  return { mime: m[1], buffer: Buffer.from(m[2], "base64") };
-}
+      res.json({
+        success: true,
+        reply: response.output_text
+      });
 
-async function fetchFastPollinationsImage(prompt, model, refImageUrl, timeoutMs) {
-  let url = "https://image.pollinations.ai/prompt/" + encodeURIComponent(prompt) +
-    "?width=1024&height=1024&nologo=true&model=" + encodeURIComponent(model) +
-    "&seed=" + Math.floor(Math.random() * 999999);
-  if (refImageUrl) url += "&image=" + encodeURIComponent(refImageUrl);
-  try {
-    const res = await fetchWithTimeout(url, { method: "GET" }, timeoutMs || 22000);
-    if (!res.ok) return null;
-    const ct = res.headers.get("content-type") || "image/jpeg";
-    if (!ct.includes("image")) return null;
-    const buf = Buffer.from(await res.arrayBuffer());
-    if (buf.length < 1000) return null;
-    return { buffer: buf, mime: ct.split(";")[0] || "image/jpeg" };
-  } catch (e) {
-    return null;
-  }
-}
+    } catch (error) {
+      console.error("Image Analysis Error:", error);
 
-app.post("/api/image", async (req, res) => {
-  try {
-    const { image, prompt, mode } = req.body || {};
-    if (!prompt || !String(prompt).trim()) {
-      return res.status(400).json({ error: "Prompt likhein ke kya banana/edit karna hai" });
+      res.status(500).json({
+        error: error.message
+      });
     }
+  }
+);
 
-    const baseUrl = getBaseUrl(req);
-    let refUrl = null;
-    let parsedImg = null;
+// =====================================
+// 3. IMAGE EDITING
+// =====================================
 
-    if (image && typeof image === "string" && image.startsWith("data:image")) {
-      parsedImg = parseDataUrl(image);
-      if (parsedImg) {
-        const id = crypto.randomBytes(8).toString("hex");
-        tempImages.set(id, parsedImg);
-        refUrl = baseUrl + "/temp/" + id;
+app.post(
+  "/api/image/edit",
+  upload.single("image"),
+  async (req, res) => {
+    try {
+      const { prompt } = req.body;
+
+      if (!req.file || !prompt) {
+        return res.status(400).json({
+          error: "Image aur editing prompt zaroori hain."
+        });
       }
+
+      const imageFile = await toFile(
+        req.file.buffer,
+        req.file.originalname || "image.png",
+        {
+          type: req.file.mimetype
+        }
+      );
+
+      const result = await openai.images.edit({
+        model: IMAGE_MODEL,
+        image: imageFile,
+        prompt,
+        size: "auto"
+      });
+
+      const image = result.data?.[0]?.b64_json;
+
+      if (!image) {
+        throw new Error("Edited image nahi mili.");
+      }
+
+      res.json({
+        success: true,
+        image: `data:image/png;base64,${image}`
+      });
+
+    } catch (error) {
+      console.error("Image Edit Error:", error);
+
+      res.status(500).json({
+        error: error.message
+      });
+    }
+  }
+);
+
+// =====================================
+// 4. GENERATE NEW IMAGE
+// =====================================
+
+app.post("/api/image/generate", async (req, res) => {
+  try {
+    const { prompt } = req.body;
+
+    if (!prompt || typeof prompt !== "string") {
+      return res.status(400).json({
+        error: "Image prompt likhein."
+      });
     }
 
-    let finalPrompt = String(prompt).trim();
-    if (finalPrompt.length < 25) {
-      finalPrompt = finalPrompt + ", realistic portrait, natural lighting, sharp focus, high detail, photorealistic 8k";
-    }
+    const result = await openai.images.generate({
+      model: IMAGE_MODEL,
+      prompt,
+      size: "1024x1024"
+    });
 
-    // صرف تیز چلنے والے ماڈلز (کوئی 55s والا لمبا loop نہیں)
-    let result = null;
+    const image = result.data?.[0]?.b64_json;
 
-    if (refUrl) {
-      // Image edit / background change ke liye pehle kontext (15s), phir flux
-      result = await fetchFastPollinationsImage(finalPrompt, "kontext", refUrl, 15000);
-    }
-    if (!result) {
-      result = await fetchFastPollinationsImage(finalPrompt, "flux", null, 22000);
-    }
-    if (!result) {
-      result = await fetchFastPollinationsImage(finalPrompt, "turbo", null, 20000);
-    }
-
-    if (!result) {
-      return res.status(500).json({ error: "Photo 20-30 second mein nahi ban saki. Dobara button dabayein." });
-    }
-
-    const outId = crypto.randomBytes(8).toString("hex");
-    tempImages.set(outId, result);
-
-    if (tempImages.size > 25) {
-      tempImages.delete(tempImages.keys().next().value);
+    if (!image) {
+      throw new Error("Image generate nahi hui.");
     }
 
     res.json({
-      imageUrl: baseUrl + "/temp/" + outId,
-      sourceImageUrl: refUrl,
-      promptUsed: finalPrompt
+      success: true,
+      image: `data:image/png;base64,${image}`
     });
-  } catch (err) {
-    res.status(500).json({ error: String(err) });
+
+  } catch (error) {
+    console.error("Image Generation Error:", error);
+
+    res.status(500).json({
+      error: error.message
+    });
   }
 });
 
-app.listen(PORT, () => {
-  console.log(AI_NAME + " backend running on port " + PORT);
+// =====================================
+// 5. VOICE TO TEXT
+// =====================================
+
+app.post(
+  "/api/voice/transcribe",
+  upload.single("audio"),
+  async (req, res) => {
+    try {
+      if (!req.file) {
+        return res.status(400).json({
+          error: "Audio recording upload karein."
+        });
+      }
+
+      const audioFile = await toFile(
+        req.file.buffer,
+        req.file.originalname || "recording.webm",
+        {
+          type: req.file.mimetype
+        }
+      );
+
+      const result =
+        await openai.audio.transcriptions.create({
+          file: audioFile,
+          model: TRANSCRIBE_MODEL
+        });
+
+      res.json({
+        success: true,
+        text: result.text
+      });
+
+    } catch (error) {
+      console.error("Transcription Error:", error);
+
+      res.status(500).json({
+        error: error.message
+      });
+    }
+  }
+);
+
+// =====================================
+// 6. TEXT TO VOICE
+// =====================================
+
+app.post("/api/voice/speak", async (req, res) => {
+  try {
+    const {
+      text,
+      voice = "alloy"
+    } = req.body;
+
+    if (!text || typeof text !== "string") {
+      return res.status(400).json({
+        error: "Text zaroori hai."
+      });
+    }
+
+    const audio = await openai.audio.speech.create({
+      model: TTS_MODEL,
+      voice,
+      input: text.slice(0, 4000),
+      response_format: "mp3"
+    });
+
+    const buffer = Buffer.from(
+      await audio.arrayBuffer()
+    );
+
+    res.setHeader("Content-Type", "audio/mpeg");
+    res.setHeader("Content-Length", buffer.length);
+
+    res.send(buffer);
+
+  } catch (error) {
+    console.error("Speech Error:", error);
+
+    res.status(500).json({
+      error: error.message
+    });
+  }
+});
+
+// =====================================
+// 7. VOICE CHAT
+// =====================================
+
+app.post(
+  "/api/voice/chat",
+  upload.single("audio"),
+  async (req, res) => {
+    try {
+      if (!req.file) {
+        return res.status(400).json({
+          error: "Voice recording zaroori hai."
+        });
+      }
+
+      const sessionId =
+        req.body.sessionId || "default-user";
+
+      const lang = req.body.lang || "auto";
+
+      if (!validSession(sessionId)) {
+        return res.status(400).json({
+          error: "Invalid session ID."
+        });
+      }
+
+      const audioFile = await toFile(
+        req.file.buffer,
+        req.file.originalname || "recording.webm",
+        {
+          type: req.file.mimetype
+        }
+      );
+
+      // Convert voice into text
+      const transcription =
+        await openai.audio.transcriptions.create({
+          file: audioFile,
+          model: TRANSCRIBE_MODEL
+        });
+
+      const message = transcription.text;
+
+      if (!message.trim()) {
+        return res.status(400).json({
+          error: "Voice samajh nahi aayi."
+        });
+      }
+
+      // Get AI answer
+      const history = getHistory(sessionId);
+
+      const answer = await openai.responses.create({
+        model: CHAT_MODEL,
+        instructions: SYSTEM_PROMPT +
+          `\nRespond in this language: ${lang}.`,
+        input: [
+          ...history.slice(-20),
+          {
+            role: "user",
+            content: message
+          }
+        ]
+      });
+
+      const reply = answer.output_text || "";
+
+      history.push(
+        { role: "user", content: message },
+        { role: "assistant", content: reply }
+      );
+
+      // Convert answer into voice
+      const audio = await openai.audio.speech.create({
+        model: TTS_MODEL,
+        voice: "alloy",
+        input: reply.slice(0, 4000),
+        response_format: "mp3"
+      });
+
+      const audioBuffer = Buffer.from(
+        await audio.arrayBuffer()
+      );
+
+      res.json({
+        success: true,
+        transcript: message,
+        reply,
+        audioBase64: audioBuffer.toString("base64"),
+        audioMimeType: "audio/mpeg"
+      });
+
+    } catch (error) {
+      console.error("Voice Chat Error:", error);
+
+      res.status(500).json({
+        error: error.message
+      });
+    }
+  }
+);
+
+// =====================================
+// 8. CLEAR CHAT HISTORY
+// =====================================
+
+function clearChat(req, res) {
+  const sessionId =
+    req.body?.sessionId || "default-user";
+
+  if (!validSession(sessionId)) {
+    return res.status(400).json({
+      error: "Invalid session ID."
+    });
+  }
+
+  chatSessions.delete(sessionId);
+
+  res.json({
+    success: true,
+    status: "Chat history clear ho gayi hai."
+  });
+}
+
+app.post("/api/clear", clearChat);
+app.post("/clear", clearChat);
+
+// =====================================
+// ERROR HANDLING
+// =====================================
+
+app.use((err, req, res, next) => {
+  console.error("Server Error:", err.message);
+
+  if (res.headersSent) {
+    return next(err);
+  }
+
+  res.status(500).json({
+    success: false,
+    error: err.message || "Server error."
+  });
+});
+
+// START SERVER
+app.listen(PORT, "0.0.0.0", () => {
+  console.log(`${AI_NAME} Server Running`);
+  console.log(`Port: ${PORT}`);
 });
